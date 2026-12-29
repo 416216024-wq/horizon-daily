@@ -1,0 +1,97 @@
+name: Horizon Daily
+
+on:
+  schedule:
+    # GitHub Actions cron uses UTC. 02:00 / 08:00 / 12:00 UTC = 10:00 / 16:00 / 20:00 Asia/Shanghai.
+    - cron: '0 2 * * *'
+    - cron: '0 8 * * *'
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: horizon-daily
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Restore WeChat session
+        env:
+          WECHAT_SESSION_KEY: ${{ secrets.WECHAT_SESSION_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          printf '%s' "$WECHAT_SESSION_KEY" | openssl enc -aes-256-cbc -d -pbkdf2 -md sha256 -pass stdin -in deploy/wechat_session.enc -out data/wechat_session.json
+          chmod 600 data/wechat_session.json
+
+      - name: Choose fetch window
+        id: window
+        run: |
+          case "${{ github.event.schedule }}" in
+            "0 2 * * *") hours=14 ;;
+            "0 8 * * *") hours=6 ;;
+            "0 12 * * *") hours=4 ;;
+            *) hours=24 ;;
+          esac
+          echo "hours=$hours" >> "$GITHUB_OUTPUT"
+
+      - name: Generate digest
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run horizon --hours ${{ steps.window.outputs.hours }}
+
+      - name: Build web pages
+        run: uv run python deploy/publish_web.py
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Push digest link to WeChat
+        run: uv run python deploy/send_wechat_link.py --page-url "${{ steps.deployment.outputs.page_url }}"
+
+      - name: Save state
+        if: always()
+        env:
+          WECHAT_SESSION_KEY: ${{ secrets.WECHAT_SESSION_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -f data/wechat_session.json ]; then
+            printf '%s' "$WECHAT_SESSION_KEY" | openssl enc -aes-256-cbc -salt -pbkdf2 -md sha256 -pass stdin -in data/wechat_session.json -out deploy/wechat_session.enc
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A docs data/summaries deploy/wechat_session.enc
+          if ! git diff --cached --quiet; then
+            git commit -m "Update digest $(date -u +%F)"
+            git push
+          fi
